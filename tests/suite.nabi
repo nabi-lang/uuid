@@ -1,0 +1,23 @@
+//! Tests: RFC 9562 Appendix A vectors, the text forms and their errors,
+//! version 7 ordering (one thread and many), bit layout and uniqueness.
+
+mod layout;
+mod text;
+mod v7;
+mod vectors;
+
+use pkg::Uuid;
+
+/// `s` read, or a panic naming it.
+pub fn p(s: str) -> Uuid {
+    try pkg::parse(s) catch e { panic(f"{s}: {e}"); }
+}
+
+/// The error of reading `s`; panics when it reads.
+pub fn error(s: str) -> pkg::UuidError {
+    let u = try pkg::parse(s) catch e { return e; };
+    panic(f"{s} read as {u}");
+}
+
+/// The message of reading `s`.
+pub fn err(s: str) -> str { error(s).message() }

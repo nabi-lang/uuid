@@ -1,0 +1,130 @@
+//! Version 7 UUIDs that increase: RFC 9562 section 6.2, method 1, with
+//! a 42-bit counter (the 12 bits of `rand_a` and the top 30 of
+//! `rand_b`) after the millisecond, and 32 fresh random bits.
+
+use pkg::Uuid;
+use std::time::SystemTime;
+
+/// Counter bits.
+const BITS: u64 = 42u64;
+/// A new millisecond's counter starts below this: its top bit is 0,
+/// which leaves at least 2^41 increments before it overflows.
+const SEED: u64 = 0x1ffffffffffu64;
+const MAX_MS: i64 = 0xffffffffffffi64;
+
+/// A source of version 7 UUIDs, each greater than the one before. Within
+/// one millisecond the counter goes up by one; when it runs out, or the
+/// clock steps back, the UUIDs carry on from the last millisecond used
+/// (a little ahead of the clock) instead of going back.
+///
+/// `Uuid::v7` uses one per process behind a lock; make your own for a
+/// clock of your choosing (`next_at`), as in tests.
+///
+/// ```nabi
+/// let g = uuid::Monotonic::new();
+/// let a = g.next_at(1000);
+/// let b = g.next_at(1000);
+/// let c = g.next_at(999);
+/// assert(a < b && b < c && c.unix_ms() == 1000);
+/// ```
+pub struct Monotonic {
+    ms: i64;
+    ctr: u64;
+}
+
+impl Monotonic {
+    /// A source that has made nothing yet.
+    ///
+    /// ```nabi
+    /// let g = uuid::Monotonic::new();
+    /// assert(g.next().version() == uuid::Version::SortRand);
+    /// ```
+    pub fn new() -> Monotonic { Monotonic { ms: -1, ctr: 0u64 } }
+
+    /// The next UUID for the wall clock now.
+    ///
+    /// ```nabi
+    /// let g = uuid::Monotonic::new();
+    /// let a = g.next();
+    /// assert(a < g.next());
+    /// ```
+    pub fn next(ref self) -> Uuid { self.next_at(now_ms()) }
+
+    /// The next UUID for Unix time `ms` (milliseconds; below 0 counts
+    /// as 0). Greater than every UUID this source made before.
+    ///
+    /// ```nabi
+    /// let g = uuid::Monotonic::new();
+    /// assert(g.next_at(5).unix_ms() == 5);
+    /// ```
+    pub fn next_at(ref self, ms: i64) -> Uuid {
+        let r = std::random::bytes(8);
+        let x = 0u64;
+        for b in r { x = (x << 8) | (b as u64); }
+        let (m, c) = step(self.ms, self.ctr, ms, x);
+        self.ms = m;
+        self.ctr = c;
+        make(m, c, x)
+    }
+}
+
+/// The state after one UUID at clock `now` with random bits `r`:
+/// a later millisecond seeds the counter, else it counts on.
+fn step(last: i64, ctr: u64, now: i64, r: u64) -> (i64, u64) {
+    let t = if now < 0 { 0i64 } else { now };
+    if t > last {
+        return (t, (r >> 22) & SEED);
+    }
+    let c = ctr + 1u64;
+    if c >> BITS != 0u64 {
+        // Out of counter: borrow the next millisecond.
+        return (last + 1, (r >> 22) & SEED);
+    }
+    (last, c)
+}
+
+/// The UUID of millisecond `ms`, counter `ctr` and random low bits.
+fn make(ms: i64, ctr: u64, r: u64) -> Uuid {
+    if ms > MAX_MS {
+        panic("uuid: the version 7 clock passed 2^48 - 1 milliseconds (year 10889)");
+    }
+    Uuid::v7_from(ms, ctr >> 30, ((ctr & 0x3fffffffu64) << 32) | (r & 0xffffffffu64))
+}
+
+fn now_ms() -> i64 { SystemTime::now().unix_nanos() / 1000000 }
+
+/// The process's source: millisecond and counter of the last UUID.
+static STATE: Mutex<(i64, u64)> = Mutex::new((-1i64, 0u64));
+
+/// The next UUID of the process's source.
+pub(pkg) fn global() -> Uuid {
+    let r = std::random::bytes(8);
+    let x = 0u64;
+    for b in r { x = (x << 8) | (b as u64); }
+    let now = now_ms();
+    let m = 0i64;
+    let c = 0u64;
+    using g = STATE.lock() {
+        let (last, ctr) = g.get();
+        let (m2, c2) = step(last, ctr, now, x);
+        g.set((m2, c2));
+        m = m2;
+        c = c2;
+    }
+    make(m, c, x)
+}
+
+#[test]
+fn step_carries() {
+    // A later millisecond seeds below 2^41, whatever the random bits.
+    assert(step(-1, 0u64, 9, 0xffffffffffffffffu64) == (9i64, SEED));
+    // The same or an earlier one counts on.
+    assert(step(9, 5u64, 9, 0u64) == (9i64, 6u64));
+    assert(step(9, 5u64, 3, 0u64) == (9i64, 6u64));
+    // A full counter borrows the next millisecond and seeds again.
+    let full = (1u64 << BITS) - 1u64;
+    assert(step(9, full, 9, 0u64) == (10i64, 0u64));
+    assert(make(9, full, 0u64) < make(10, 0u64, 0u64));
+    // Negative clocks count as 0.
+    assert(step(-1, 0u64, -5, 0u64) == (0i64, 0u64));
+}

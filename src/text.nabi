@@ -1,0 +1,178 @@
+//! The text forms: hyphenated, simple, braced and URN, read and written.
+
+use pkg::Uuid;
+
+const DIGITS_LOWER: str = "0123456789abcdef";
+const DIGITS_UPPER: str = "0123456789ABCDEF";
+
+/// A text that is not a UUID: what is wrong, and what to write.
+///
+/// ```nabi
+/// let u = try uuid::parse("6ba7b810-9dad-11d1-80b4-00c04fd430cg") catch e {
+///     assert(e.position() == 36);
+///     return;
+/// };
+/// panic(f"read {u}");
+/// ```
+#[derive(Clone, PartialEq)]
+pub struct UuidError {
+    msg: str;
+    pos: usize;
+}
+
+impl UuidError {
+    /// An error with message `msg` at character `pos` (1-based; 0 when
+    /// it is about the whole input).
+    ///
+    /// ```nabi
+    /// let e = uuid::UuidError::new("bad", 3);
+    /// assert(e.position() == 3 && e.message() == "bad");
+    /// ```
+    pub fn new(msg: str, pos: usize) -> UuidError { UuidError { msg, pos } }
+
+    /// What is wrong and what to write instead.
+    ///
+    /// ```nabi
+    /// let u = try uuid::parse("") catch e {
+    ///     assert(e.message().contains("32 hex digits"));
+    ///     return;
+    /// };
+    /// panic(f"read {u}");
+    /// ```
+    pub fn message(self) -> str { self.msg }
+
+    /// The character the error is at, 1-based; 0 when it is about the
+    /// whole input (its length).
+    ///
+    /// ```nabi
+    /// let u = try uuid::parse("x6ba7b8109dad11d180b400c04fd430c") catch e {
+    ///     assert(e.position() == 1);
+    ///     return;
+    /// };
+    /// panic(f"read {u}");
+    /// ```
+    pub fn position(self) -> usize { self.pos }
+}
+
+impl Display for UuidError {
+    fn fmt(self, ref f: Formatter) throws (FmtError) { try f.write_str(self.msg) }
+}
+
+impl Debug for UuidError {
+    fn fmt(self, ref f: Formatter) throws (FmtError) { try f.write_str(f"UuidError({self.msg})") }
+}
+
+impl Error for UuidError {}
+
+/// The value of hex digit `b`; 16 for anything else.
+fn hex(b: u8) -> u64 {
+    if b >= b'0' && b <= b'9' {
+        (b - b'0') as u64
+    } else if b >= b'a' && b <= b'f' {
+        (b - b'a') as u64 + 10u64
+    } else if b >= b'A' && b <= b'F' {
+        (b - b'A') as u64 + 10u64
+    } else {
+        16u64
+    }
+}
+
+/// The character at byte `i` of `s`, for a message.
+fn shown(s: str, i: usize) -> str {
+    let c = s[i:].chars().next() ?? ' ';
+    if c == '`' { "a backtick" } else if c.is_control() || c == ' ' { f"{c:?}" } else { f"`{c}`" }
+}
+
+/// The 1-based character position of byte `i` in `s`.
+fn column(s: str, i: usize) -> usize { s[:i].chars().count() + 1 }
+
+/// Whether `s` starts with `p`, ASCII case ignored.
+fn starts_ci(s: str, p: str) -> bool {
+    if s.len() < p.len() { return false; }
+    for i in 0..p.len() {
+        let a = s.byte(i);
+        let b = p.byte(i);
+        let la = if a >= b'A' && a <= b'Z' { a + 32u8 } else { a };
+        if la != b { return false; }
+    }
+    true
+}
+
+/// The hex digits of `s[at..at + n]`, hyphens at `hy` (offsets from
+/// `at`) skipped; `off` is how far `s` is into the original text.
+fn digits(text: str, off: usize, s: str, hy: bool) throws (UuidError) -> Uuid {
+    let hi = 0u64;
+    let lo = 0u64;
+    let k = 0usize;
+    let i = 0usize;
+    let n = s.len();
+    while i < n {
+        let b = s.byte(i);
+        if hy && (i == 8 || i == 13 || i == 18 || i == 23) {
+            if b != b'-' {
+                let what = if hex(b) < 16u64 { "a hex digit" } else { shown(s, i) };
+                throw UuidError::new(f"expected `-` at character {column(text, off + i)}, found {what}; the hyphenated form is 8-4-4-4-12 hex digits, e.g. `67e55044-10b1-426f-9247-bb680e5fe0c8`", column(text, off + i));
+            }
+            i += 1;
+            continue;
+        }
+        let d = hex(b);
+        if d == 16u64 {
+            let help = if b == b'-' {
+                if hy { "; hyphens go after hex digits 8, 12, 16 and 20 (8-4-4-4-12)" } else { "; write all 32 digits without hyphens, or hyphenate as 8-4-4-4-12" }
+            } else {
+                "; a UUID has only the hex digits 0-9 and a-f"
+            };
+            throw UuidError::new(f"{shown(s, i)} at character {column(text, off + i)} is not a hex digit{help}", column(text, off + i));
+        }
+        if k < 16 { hi = (hi << 4) | d; } else { lo = (lo << 4) | d; }
+        k += 1;
+        i += 1;
+    }
+    Uuid::from_u64_pair(hi, lo)
+}
+
+/// Read `s` in any of the four forms.
+pub(pkg) fn parse(s: str) throws (UuidError) -> Uuid {
+    let n = s.len();
+    if n == 36 {
+        return try digits(s, 0, s, true);
+    }
+    if n == 32 {
+        return try digits(s, 0, s, false);
+    }
+    if n == 38 && s.byte(0) == b'{' {
+        if s.byte(37) != b'}' {
+            throw UuidError::new(f"the braced form ends with `}}`, found {shown(s, 37)} at character 38", 38);
+        }
+        return try digits(s, 1, s[1:37], true);
+    }
+    if starts_ci(s, "urn:uuid:") {
+        let rest = s[9:];
+        if rest.len() != 36 {
+            throw UuidError::new(f"`urn:uuid:` takes the hyphenated form, 36 characters (8-4-4-4-12 hex digits), found {rest.chars().count()}", 0);
+        }
+        return try digits(s, 9, rest, true);
+    }
+    if n > 0 && s.byte(0) == b'{' {
+        throw UuidError::new(f"the braced form is 38 characters, `{{` and `}}` around 8-4-4-4-12 hex digits; found {s.chars().count()}", 0);
+    }
+    let t = s.trim();
+    if t.len() != n && (t.len() == 32 || t.len() == 36 || t.len() == 38) {
+        throw UuidError::new("a UUID has no spaces around it; trim the text first", 0);
+    }
+    throw UuidError::new(f"a UUID is 32 hex digits, or 36 characters with hyphens (8-4-4-4-12, e.g. `67e55044-10b1-426f-9247-bb680e5fe0c8`); found {s.chars().count()} characters", 0);
+}
+
+/// `hi` and `lo` as hex, hyphenated or not, in either case.
+pub(pkg) fn write(hi: u64, lo: u64, hyphens: bool, upper: bool) -> str {
+    let digits = if upper { DIGITS_UPPER } else { DIGITS_LOWER };
+    let out: List<u8> = List::with_capacity(36);
+    for k in 0..32 {
+        if hyphens && (k == 8 || k == 12 || k == 16 || k == 20) { out.push(b'-'); }
+        let x = if k < 16 { hi } else { lo };
+        let shift = (60 - 4 * (k % 16)) as u64;
+        out.push(digits.byte(((x >> shift) & 0xfu64) as usize));
+    }
+    try! str::from_utf8(out)
+}

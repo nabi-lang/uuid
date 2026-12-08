@@ -1,0 +1,77 @@
+//! MD5 (RFC 1321), only for version 3 UUIDs. It is broken as a
+//! cryptographic hash: never use it for anything else.
+
+use core::convert::AsBytes;
+
+const S: [u32; 64] = [
+    7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32,
+    5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32,
+    4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32,
+    6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+];
+
+const K: [u32; 64] = [
+    0xd76aa478u32, 0xe8c7b756u32, 0x242070dbu32, 0xc1bdceeeu32, 0xf57c0fafu32, 0x4787c62au32, 0xa8304613u32, 0xfd469501u32,
+    0x698098d8u32, 0x8b44f7afu32, 0xffff5bb1u32, 0x895cd7beu32, 0x6b901122u32, 0xfd987193u32, 0xa679438eu32, 0x49b40821u32,
+    0xf61e2562u32, 0xc040b340u32, 0x265e5a51u32, 0xe9b6c7aau32, 0xd62f105du32, 0x02441453u32, 0xd8a1e681u32, 0xe7d3fbc8u32,
+    0x21e1cde6u32, 0xc33707d6u32, 0xf4d50d87u32, 0x455a14edu32, 0xa9e3e905u32, 0xfcefa3f8u32, 0x676f02d9u32, 0x8d2a4c8au32,
+    0xfffa3942u32, 0x8771f681u32, 0x6d9d6122u32, 0xfde5380cu32, 0xa4beea44u32, 0x4bdecfa9u32, 0xf6bb4b60u32, 0xbebfbc70u32,
+    0x289b7ec6u32, 0xeaa127fau32, 0xd4ef3085u32, 0x04881d05u32, 0xd9d4d039u32, 0xe6db99e5u32, 0x1fa27cf8u32, 0xc4ac5665u32,
+    0xf4292244u32, 0x432aff97u32, 0xab9423a7u32, 0xfc93a039u32, 0x655b59c3u32, 0x8f0ccc92u32, 0xffeff47du32, 0x85845dd1u32,
+    0x6fa87e4fu32, 0xfe2ce6e0u32, 0xa3014314u32, 0x4e0811a1u32, 0xf7537e82u32, 0xbd3af235u32, 0x2ad7d2bbu32, 0xeb86d391u32,
+];
+
+/// The state after the 64-byte block of `m` at `at`.
+fn block(h: [u32; 4], m: Slice<u8>, at: usize) -> [u32; 4] {
+    let w = [0u32; 16];
+    for i in 0..16 {
+        let j = at + 4 * i;
+        w[i] = (m[j] as u32) | ((m[j + 1] as u32) << 8) | ((m[j + 2] as u32) << 16) | ((m[j + 3] as u32) << 24);
+    }
+    let a = h[0];
+    let b = h[1];
+    let c = h[2];
+    let d = h[3];
+    for i in 0..64 {
+        let (f, g) = if i < 16 {
+            ((b & c) | (!b & d), i)
+        } else if i < 32 {
+            ((d & b) | (!d & c), (5 * i + 1) % 16)
+        } else if i < 48 {
+            (b ^ c ^ d, (3 * i + 5) % 16)
+        } else {
+            (c ^ (b | !d), (7 * i) % 16)
+        };
+        let t = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(w[g]);
+        a = d;
+        d = c;
+        c = b;
+        b = b.wrapping_add(t.rotate_left(S[i]));
+    }
+    [h[0].wrapping_add(a), h[1].wrapping_add(b), h[2].wrapping_add(c), h[3].wrapping_add(d)]
+}
+
+/// The 16-byte MD5 digest of `data`.
+pub(pkg) fn digest<B: AsBytes>(data: B) -> List<u8> {
+    let s = data.byte_slice();
+    let n = s.len();
+    // The message, 0x80, zeros to 56 mod 64, the bit length.
+    let total = (n + 9 + 63) / 64 * 64;
+    let m: List<u8> = List::with_capacity(total);
+    for x in s { m.push(x); }
+    m.push(0x80u8);
+    while m.len() % 64 != 56 { m.push(0u8); }
+    let bits = (n as u64).wrapping_mul(8u64);
+    for k in 0..8 { m.push(((bits >> (8 * k) as u64) & 0xffu64) as u8); }
+    let h: [u32; 4] = [0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32];
+    let at = 0usize;
+    while at < m.len() {
+        h = block(h, m, at);
+        at += 64;
+    }
+    let out: List<u8> = List::with_capacity(16);
+    for x in h {
+        for k in 0..4 { out.push(((x >> (8 * k) as u32) & 0xffu32) as u8); }
+    }
+    out
+}

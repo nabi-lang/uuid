@@ -1,0 +1,32 @@
+// Generation, formatting and parsing.
+
+use pkg::Uuid;
+use core::bench::Bench;
+use core::hint::black_box;
+
+#[bench]
+fn v4(b: Bench) { b.iter(|| Uuid::v4()); }
+
+#[bench]
+fn v7(b: Bench) { b.iter(|| Uuid::v7()); }
+
+#[bench]
+fn v5(b: Bench) { b.iter(|| Uuid::v5(pkg::NAMESPACE_DNS, black_box("www.example.com"))); }
+
+#[bench]
+fn to_str(b: Bench) {
+    let u = Uuid::v4();
+    b.iter(|| black_box(u).to_str());
+}
+
+#[bench]
+fn parse_hyphenated(b: Bench) {
+    let s = Uuid::v4().to_str();
+    b.iter(|| try pkg::parse(black_box(s)) catch e { panic(f"{e}"); });
+}
+
+#[bench]
+fn parse_simple(b: Bench) {
+    let s = Uuid::v4().simple();
+    b.iter(|| try pkg::parse(black_box(s)) catch e { panic(f"{e}"); });
+}

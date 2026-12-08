@@ -1,0 +1,83 @@
+// The four text forms, both cases, and the errors.
+
+use sup::{err, error, p};
+use pkg::Uuid;
+
+const H: str = "f81d4fae-7dec-11d0-a765-00a0c91e6bf6";
+
+#[test]
+fn forms_read() {
+    let u = p(H);
+    assert(p("F81D4FAE-7DEC-11D0-A765-00A0C91E6BF6") == u);
+    assert(p("f81d4fae7dec11d0a76500a0c91e6bf6") == u);
+    assert(p("F81d4FAE7DEC11D0A76500A0C91E6BF6") == u);
+    assert(p("{f81d4fae-7dec-11d0-a765-00a0c91e6bf6}") == u);
+    assert(p("urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf6") == u);
+    assert(p("URN:UUID:F81D4FAE-7DEC-11D0-A765-00A0C91E6BF6") == u);
+    assert(try! H.parse::<Uuid>() == u);
+    assert(try! Uuid::parse(H) == u);
+}
+
+#[test]
+fn forms_written() {
+    let u = p(H);
+    assert(u.to_str() == H && f"{u}" == H);
+    assert(u.to_upper() == "F81D4FAE-7DEC-11D0-A765-00A0C91E6BF6");
+    assert(u.simple() == "f81d4fae7dec11d0a76500a0c91e6bf6");
+    assert(u.braced() == "{" + H + "}");
+    assert(u.urn() == "urn:uuid:" + H);
+    assert(f"{u:?}" == "Uuid(" + H + ")");
+}
+
+#[test]
+fn round_trip() {
+    for _ in 0..2000 {
+        let u = Uuid::v4();
+        assert(p(u.to_str()) == u && p(u.simple()) == u && p(u.urn()) == u);
+        assert(p(u.braced()) == u && p(u.to_upper()) == u);
+        assert(Uuid::from_bytes(u.as_bytes()) == u);
+        assert(try! Uuid::from_slice(u.to_list()) == u);
+        let (h, l) = u.as_u64_pair();
+        assert(Uuid::from_u64_pair(h, l) == u);
+    }
+}
+
+#[test]
+fn length_errors() {
+    assert(err("").contains("a UUID is 32 hex digits, or 36 characters with hyphens"));
+    assert(err("").contains("found 0 characters"));
+    assert(err("f81d4fae-7dec-11d0-a765-00a0c91e6bf").contains("found 35 characters"));
+    assert(err("{f81d4fae-7dec-11d0-a765-00a0c91e6bf6").contains("braced form is 38 characters"));
+    assert(err("urn:uuid:f81d4fae7dec11d0a76500a0c91e6bf6").contains("`urn:uuid:` takes the hyphenated form"));
+    assert(err(" f81d4fae7dec11d0a76500a0c91e6bf6 ").contains("no spaces around it"));
+}
+
+#[test]
+fn digit_errors() {
+    let m = err("f81d4fae-7dec-11d0-a765-00a0c91e6bfg");
+    assert(m == "`g` at character 36 is not a hex digit; a UUID has only the hex digits 0-9 and a-f", m);
+    let x = error("x81d4fae7dec11d0a76500a0c91e6bf6");
+    assert(x.position() == 1 && f"{x}" == x.message());
+    assert(err("{f81d4fae-7dec-11d0-a765-00a0c91e6bfz}").contains("character 37"));
+    assert(err("urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bfz").contains("character 45"));
+    assert(err("f81d4fae-7dec-11d0-a765-00a0c91e6b\u{e9}").contains("`\u{e9}` at character 35"));
+}
+
+#[test]
+fn hyphen_errors() {
+    let m = err("f81d4fae7-dec-11d0-a765-00a0c91e6bf6");
+    assert(m.starts_with("expected `-` at character 9, found a hex digit; the hyphenated form is 8-4-4-4-12"), m);
+    assert(err("f81d4fae-7dec-11d0-a765-00a0c91e-bf6").contains("hyphens go after hex digits 8, 12, 16 and 20"));
+    assert(err("f81d4fae-7dec11d0a76500a0c91e6bf").contains("found 32 characters") == false);
+    assert(err("f81d4fae-7dec11d0a76500a0c91e6bf").contains("write all 32 digits without hyphens"));
+    assert(err("{f81d4fae-7dec-11d0-a765-00a0c91e6bf6]").contains("ends with `}`"));
+}
+
+#[test]
+fn from_slice_length() {
+    let u = try Uuid::from_slice([1u8, 2u8, 3u8]) catch e {
+        assert(e.message() == "a UUID is 16 bytes, not 3");
+        return;
+    };
+    panic(f"read {u}");
+}

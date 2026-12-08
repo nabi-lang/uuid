@@ -1,0 +1,96 @@
+// Version 7: the clock, the counter, and order across threads.
+
+use pkg::{Monotonic, Uuid, Version};
+
+#[test]
+fn v7_now() {
+    let before = std::time::SystemTime::now().unix_nanos() / 1000000;
+    let u = Uuid::v7();
+    let after = std::time::SystemTime::now().unix_nanos() / 1000000;
+    let ms = u.unix_ms() ?? 0;
+    // The source may run a little ahead of the clock, never behind.
+    assert(ms >= before && ms <= after + 1000, f"{ms} {before} {after}");
+    assert(u.version() == Version::SortRand);
+}
+
+#[test]
+fn v7_increases() {
+    let last = Uuid::v7();
+    for _ in 0..100000 {
+        let u = Uuid::v7();
+        assert(u > last, f"{u} after {last}");
+        last = u;
+    }
+}
+
+#[test]
+fn same_millisecond_counts() {
+    let g = Monotonic::new();
+    let a = g.next_at(42);
+    let prev = a;
+    for _ in 0..10000 {
+        let u = g.next_at(42);
+        assert(u > prev && u.unix_ms() == 42);
+        prev = u;
+    }
+}
+
+#[test]
+fn clock_steps_back() {
+    let g = Monotonic::new();
+    let a = g.next_at(5000);
+    let b = g.next_at(10);
+    let c = g.next_at(-3);
+    assert(a < b && b < c && c.unix_ms() == 5000);
+    let d = g.next_at(5001);
+    assert(c < d && d.unix_ms() == 5001);
+}
+
+#[test]
+fn seed_leaves_headroom() {
+    // A new millisecond's counter has its top bit clear.
+    let g = Monotonic::new();
+    for ms in 0..2000 {
+        let (hi, lo) = g.next_at(ms as i64).as_u64_pair();
+        let ctr = ((hi & 0xfffu64) << 30) | ((lo >> 32) & 0x3fffffffu64);
+        assert(ctr < 0x20000000000u64);
+    }
+}
+
+#[test]
+fn v7_at_fields() {
+    let u = Uuid::v7_at(0);
+    assert(u.unix_ms() == 0);
+    let m = Uuid::v7_at(0xffffffffffff);
+    assert(m.unix_ms() == 0xffffffffffff && m.version() == Version::SortRand);
+    assert(Uuid::v7_at(123) != Uuid::v7_at(123));
+}
+
+#[test]
+fn v7_sorts_by_time() {
+    let xs: List<Uuid> = List::new();
+    for ms in [900i64, 3, 77, 77000, 1] { xs.push(Uuid::v7_at(ms)); }
+    xs.sort();
+    let got: List<i64> = xs.iter().map(|u| u.unix_ms() ?? -1).collect();
+    assert(got == [1i64, 3, 77, 900, 77000], f"{got:?}");
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn threads_stay_ordered_and_unique() {
+    let hs: List<std::thread::JoinHandle<List<Uuid>>> = List::new();
+    for _ in 0..8 {
+        hs.push(std::thread::spawn(|| {
+            let out: List<Uuid> = List::new();
+            for _ in 0..5000 { out.push(Uuid::v7()); }
+            out
+        }));
+    }
+    let all: Dict<Uuid, bool> = Dict::new();
+    for h in hs {
+        let xs = try h.join() catch e { panic(f"{e}"); };
+        for i in 1..xs.len() { assert(xs[i - 1] < xs[i], "each thread sees them increase"); }
+        for x in xs { assert(all.insert(x, true) is none, "unique across threads"); }
+    }
+    assert(all.len() == 40000);
+}

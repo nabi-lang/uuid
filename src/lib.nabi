@@ -1,0 +1,575 @@
+//! UUIDs (RFC 9562): version 4 (random) and 7 (time-ordered, monotonic
+//! within the process) to generate, 3 and 5 (name-based), 8 (custom),
+//! 1 and 6 (Gregorian time) from their fields; parsing of the
+//! hyphenated, simple, braced and URN forms, and formatting to each.
+//!
+//! A `Uuid` is two `u64`s, so it is `Copy`, hashes cheaply, and orders
+//! as its 16 bytes do: version 7 UUIDs sort by creation time.
+
+pub mod monotonic;
+pub mod text;
+
+mod md5;
+
+pub use monotonic::Monotonic;
+pub use text::UuidError;
+
+use core::convert::AsBytes;
+use core::crypto::Sha1;
+
+/// The version field (bits 48-51), by RFC 9562's names.
+///
+/// ```nabi
+/// assert(uuid::Uuid::v4().version() == uuid::Version::Random);
+/// assert(uuid::Version::SortRand.number() == 7u8);
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Version {
+    /// 1: Gregorian time and node.
+    Mac,
+    /// 2: DCE security (read only).
+    Dce,
+    /// 3: MD5 of a namespace and a name.
+    Md5,
+    /// 4: random.
+    Random,
+    /// 5: SHA-1 of a namespace and a name.
+    Sha1,
+    /// 6: Gregorian time, reordered to sort.
+    SortMac,
+    /// 7: Unix milliseconds and random bits.
+    SortRand,
+    /// 8: custom layout.
+    Custom,
+}
+
+impl Version {
+    /// The version's number, 1 to 8.
+    ///
+    /// ```nabi
+    /// assert(uuid::Version::Random.number() == 4u8);
+    /// ```
+    pub fn number(self) -> u8 {
+        match self {
+            Version::Mac => 1u8,
+            Version::Dce => 2u8,
+            Version::Md5 => 3u8,
+            Version::Random => 4u8,
+            Version::Sha1 => 5u8,
+            Version::SortMac => 6u8,
+            Version::SortRand => 7u8,
+            Version::Custom => 8u8,
+        }
+    }
+
+    /// The version numbered `n`; `none` outside 1 to 8.
+    ///
+    /// ```nabi
+    /// assert(uuid::Version::from_number(7u8) == uuid::Version::SortRand);
+    /// assert(uuid::Version::from_number(9u8) is none);
+    /// ```
+    pub fn from_number(n: u8) -> Version | none {
+        match n {
+            1u8 => Version::Mac,
+            2u8 => Version::Dce,
+            3u8 => Version::Md5,
+            4u8 => Version::Random,
+            5u8 => Version::Sha1,
+            6u8 => Version::SortMac,
+            7u8 => Version::SortRand,
+            8u8 => Version::Custom,
+            _ => none,
+        }
+    }
+}
+
+/// The variant field (the top bits of byte 8).
+///
+/// ```nabi
+/// assert(uuid::Uuid::v7().variant() == uuid::Variant::Rfc);
+/// assert(uuid::Uuid::nil().variant() == uuid::Variant::Ncs);
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Variant {
+    /// `0xxx`: NCS, reserved (the nil UUID has it).
+    Ncs,
+    /// `10xx`: RFC 9562; every UUID this package makes.
+    Rfc,
+    /// `110x`: Microsoft, reserved.
+    Microsoft,
+    /// `111x`: reserved for later (the max UUID has it).
+    Future,
+}
+
+/// A UUID: 128 bits, kept as the big-endian halves `hi` (bytes 0-7)
+/// and `lo` (bytes 8-15). Equality, order and hash are those of the 16
+/// bytes.
+///
+/// ```nabi
+/// let a = try! uuid::parse("01890a5d-ac96-774b-bcce-b302099a8057");
+/// assert(a.to_str() == "01890a5d-ac96-774b-bcce-b302099a8057");
+/// assert(a < uuid::Uuid::max());
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Uuid {
+    hi: u64;
+    lo: u64;
+}
+
+/// The namespace of fully qualified domain names, for `v3` / `v5`.
+///
+/// ```nabi
+/// assert(uuid::NAMESPACE_DNS.to_str() == "6ba7b810-9dad-11d1-80b4-00c04fd430c8");
+/// ```
+pub const NAMESPACE_DNS: Uuid = Uuid { hi: 0x6ba7b8109dad11d1u64, lo: 0x80b400c04fd430c8u64 };
+
+/// The namespace of URLs, for `v3` / `v5`.
+///
+/// ```nabi
+/// assert(uuid::NAMESPACE_URL.to_str() == "6ba7b811-9dad-11d1-80b4-00c04fd430c8");
+/// ```
+pub const NAMESPACE_URL: Uuid = Uuid { hi: 0x6ba7b8119dad11d1u64, lo: 0x80b400c04fd430c8u64 };
+
+/// The namespace of ISO OIDs, for `v3` / `v5`.
+///
+/// ```nabi
+/// assert(uuid::NAMESPACE_OID.to_str() == "6ba7b812-9dad-11d1-80b4-00c04fd430c8");
+/// ```
+pub const NAMESPACE_OID: Uuid = Uuid { hi: 0x6ba7b8129dad11d1u64, lo: 0x80b400c04fd430c8u64 };
+
+/// The namespace of X.500 DNs, for `v3` / `v5`.
+///
+/// ```nabi
+/// assert(uuid::NAMESPACE_X500.to_str() == "6ba7b814-9dad-11d1-80b4-00c04fd430c8");
+/// ```
+pub const NAMESPACE_X500: Uuid = Uuid { hi: 0x6ba7b8149dad11d1u64, lo: 0x80b400c04fd430c8u64 };
+
+/// 100 ns ticks from 1582-10-15 (the Gregorian epoch) to 1970-01-01.
+const GREGORIAN_UNIX: u64 = 0x01b21dd213814000u64;
+
+const MASK48: u64 = 0xffffffffffffu64;
+
+/// Read a UUID in any form `Uuid::parse` takes.
+///
+/// ```nabi
+/// let u = try! uuid::parse("urn:uuid:F81D4FAE-7DEC-11D0-A765-00A0C91E6BF6");
+/// assert(u.version() == uuid::Version::Mac);
+/// ```
+pub fn parse(s: str) throws (UuidError) -> Uuid { try text::parse(s) }
+
+/// The OS's random bits, `n` `u64`s at a time.
+fn os_random(n: usize) -> List<u64> {
+    let b = std::random::bytes(8 * n);
+    let out: List<u64> = List::with_capacity(n);
+    for k in 0..n {
+        out.push(be64(b, 8 * k));
+    }
+    out
+}
+
+/// The big-endian `u64` at `b[i..i + 8]`.
+fn be64(b: Slice<u8>, i: usize) -> u64 {
+    let x = 0u64;
+    for k in 0..8 {
+        x = (x << 8) | (b[i + k] as u64);
+    }
+    x
+}
+
+/// `hi` / `lo` with the version nibble set to `v` and the variant to
+/// RFC 9562's.
+fn stamp(hi: u64, lo: u64, v: u64) -> Uuid {
+    Uuid { hi: (hi & 0xffffffffffff0fffu64) | (v << 12), lo: (lo & 0x3fffffffffffffffu64) | 0x8000000000000000u64 }
+}
+
+/// The name-based UUID from the first 16 bytes of `digest`.
+fn from_digest(d: Slice<u8>, v: u64) -> Uuid {
+    stamp(be64(d, 0), be64(d, 8), v)
+}
+
+/// The namespace's bytes followed by the name's.
+fn ns_name<B: AsBytes>(ns: Uuid, name: B) -> List<u8> {
+    let b = ns.as_bytes();
+    let s = name.byte_slice();
+    let out: List<u8> = List::with_capacity(16 + s.len());
+    for x in b { out.push(x); }
+    for x in s { out.push(x); }
+    out
+}
+
+impl Uuid {
+    /// The nil UUID, all zeros.
+    ///
+    /// ```nabi
+    /// assert(uuid::Uuid::nil().to_str() == "00000000-0000-0000-0000-000000000000");
+    /// assert(uuid::Uuid::nil().is_nil());
+    /// ```
+    pub const fn nil() -> Uuid { Uuid { hi: 0u64, lo: 0u64 } }
+
+    /// The max UUID, all ones.
+    ///
+    /// ```nabi
+    /// assert(uuid::Uuid::max().to_str() == "ffffffff-ffff-ffff-ffff-ffffffffffff");
+    /// assert(uuid::Uuid::max().is_max());
+    /// ```
+    pub const fn max() -> Uuid { Uuid { hi: 0xffffffffffffffffu64, lo: 0xffffffffffffffffu64 } }
+
+    /// A version 4 UUID: 122 bits from the OS's secure random source.
+    ///
+    /// ```nabi
+    /// let a = uuid::Uuid::v4();
+    /// assert(a.version() == uuid::Version::Random && a != uuid::Uuid::v4());
+    /// ```
+    pub fn v4() -> Uuid {
+        let r = os_random(2);
+        stamp(r[0], r[1], 4u64)
+    }
+
+    /// A version 7 UUID for now: Unix milliseconds, then a 42-bit
+    /// counter and 32 random bits. Each is greater than the one before
+    /// it in this process, across threads, even within one millisecond
+    /// or when the clock steps back (`Monotonic`).
+    ///
+    /// ```nabi
+    /// let a = uuid::Uuid::v7();
+    /// let b = uuid::Uuid::v7();
+    /// assert(a < b && b.version() == uuid::Version::SortRand);
+    /// ```
+    pub fn v7() -> Uuid { monotonic::global() }
+
+    /// A version 7 UUID for Unix time `ms` (milliseconds, 0 to
+    /// 2^48 - 1; out of range panics), with 74 random bits and no
+    /// ordering among UUIDs of the same millisecond.
+    ///
+    /// ```nabi
+    /// let u = uuid::Uuid::v7_at(1700000000000);
+    /// assert(u.unix_ms() == 1700000000000);
+    /// ```
+    pub fn v7_at(ms: i64) -> Uuid {
+        let r = os_random(2);
+        Uuid::v7_from(ms, r[0], r[1])
+    }
+
+    /// A version 7 UUID with Unix time `ms` and the low 12 bits of
+    /// `rand_a` and 62 bits of `rand_b` as its random fields, for
+    /// reproducible values; `ms` out of 0 to 2^48 - 1 panics.
+    ///
+    /// ```nabi
+    /// let u = uuid::Uuid::v7_from(0x017f22e279b0, 0xcc3u64, 0x18c4dc0c0c07398fu64);
+    /// assert(u.to_str() == "017f22e2-79b0-7cc3-98c4-dc0c0c07398f");
+    /// ```
+    pub fn v7_from(ms: i64, rand_a: u64, rand_b: u64) -> Uuid {
+        if ms < 0 || (ms as u64) > MASK48 {
+            panic(f"uuid: version 7 takes Unix milliseconds from 0 to 2^48 - 1, not {ms}");
+        }
+        stamp(((ms as u64) << 16) | (rand_a & 0xfffu64), rand_b, 7u64)
+    }
+
+    /// The version 5 UUID of `name` in `ns`: SHA-1 of the namespace's
+    /// bytes and the name's.
+    ///
+    /// ```nabi
+    /// let u = uuid::Uuid::v5(uuid::NAMESPACE_DNS, "www.example.com");
+    /// assert(u.to_str() == "2ed6657d-e927-568b-95e1-2665a8aea6a2");
+    /// ```
+    pub fn v5<B: AsBytes>(ns: Uuid, name: B) -> Uuid {
+        from_digest(Sha1::digest(ns_name(ns, name)), 5u64)
+    }
+
+    /// The version 3 UUID of `name` in `ns`: MD5 of the namespace's
+    /// bytes and the name's. Prefer `v5` for new names.
+    ///
+    /// ```nabi
+    /// let u = uuid::Uuid::v3(uuid::NAMESPACE_DNS, "www.example.com");
+    /// assert(u.to_str() == "5df41881-3aed-3515-88a7-2f4a814cf09e");
+    /// ```
+    pub fn v3<B: AsBytes>(ns: Uuid, name: B) -> Uuid {
+        from_digest(md5::digest(ns_name(ns, name)), 3u64)
+    }
+
+    /// A version 8 UUID: `b` with the version and variant bits set over
+    /// it; the other 122 bits are yours.
+    ///
+    /// ```nabi
+    /// let b: [u8; 16] = [0x24u8, 0x89u8, 0xe9u8, 0xadu8, 0x2eu8, 0xe2u8, 0x0eu8, 0x00u8, 0x0eu8, 0xc9u8, 0x32u8, 0xd5u8, 0xf6u8, 0x91u8, 0x81u8, 0xa0u8];
+    /// assert(uuid::Uuid::v8(b).to_str() == "2489e9ad-2ee2-8e00-8ec9-32d5f69181a0");
+    /// ```
+    pub fn v8(b: [u8; 16]) -> Uuid {
+        let u = Uuid::from_bytes(b);
+        stamp(u.hi, u.lo, 8u64)
+    }
+
+    /// A version 1 UUID from its fields: `ticks`, 100 ns intervals
+    /// since 1582-10-15 (60 bits), the 14-bit `clock_seq` and the
+    /// 48-bit `node`. Higher bits of each are dropped. For new
+    /// time-based UUIDs use `v7`.
+    ///
+    /// ```nabi
+    /// let u = uuid::Uuid::v1(0x1ec9414c232ab00u64, 0x33c8u16, 0x9f6bdeced846u64);
+    /// assert(u.to_str() == "c232ab00-9414-11ec-b3c8-9f6bdeced846");
+    /// ```
+    pub fn v1(ticks: u64, clock_seq: u16, node: u64) -> Uuid {
+        let t = ticks & 0x0fffffffffffffffu64;
+        let hi = ((t & 0xffffffffu64) << 32) | (((t >> 32) & 0xffffu64) << 16) | (t >> 48);
+        stamp(hi, ((clock_seq as u64) << 48) | (node & MASK48), 1u64)
+    }
+
+    /// A version 6 UUID from the fields of `v1`, the time stored most
+    /// significant first so that it sorts.
+    ///
+    /// ```nabi
+    /// let u = uuid::Uuid::v6(0x1ec9414c232ab00u64, 0x33c8u16, 0x9f6bdeced846u64);
+    /// assert(u.to_str() == "1ec9414c-232a-6b00-b3c8-9f6bdeced846");
+    /// ```
+    pub fn v6(ticks: u64, clock_seq: u16, node: u64) -> Uuid {
+        let t = ticks & 0x0fffffffffffffffu64;
+        let hi = ((t >> 12) << 16) | (t & 0xfffu64);
+        stamp(hi, ((clock_seq as u64) << 48) | (node & MASK48), 6u64)
+    }
+
+    /// The UUID of the 16 bytes `b`, as they are.
+    ///
+    /// ```nabi
+    /// let b = uuid::NAMESPACE_URL.as_bytes();
+    /// assert(uuid::Uuid::from_bytes(b) == uuid::NAMESPACE_URL);
+    /// ```
+    pub fn from_bytes(b: [u8; 16]) -> Uuid {
+        let s: Slice<u8> = b.byte_slice();
+        Uuid { hi: be64(s, 0), lo: be64(s, 8) }
+    }
+
+    /// The UUID of `b`, which must be 16 bytes.
+    ///
+    /// ```nabi
+    /// let b = uuid::NAMESPACE_DNS.to_list();
+    /// assert(try! uuid::Uuid::from_slice(b) == uuid::NAMESPACE_DNS);
+    /// assert((try? uuid::Uuid::from_slice([1u8, 2u8])) is none);
+    /// ```
+    pub fn from_slice<B: AsBytes>(b: B) throws (UuidError) -> Uuid {
+        let s = b.byte_slice();
+        let n: usize = s.len();
+        if n != 16 {
+            throw UuidError::new(f"a UUID is 16 bytes, not {n}", 0);
+        }
+        Uuid { hi: be64(s, 0), lo: be64(s, 8) }
+    }
+
+    /// The UUID whose bytes 0-7 are `hi` and 8-15 are `lo`, big-endian.
+    ///
+    /// ```nabi
+    /// let u = uuid::Uuid::from_u64_pair(1u64, 2u64);
+    /// assert(u.to_str() == "00000000-0000-0001-0000-000000000002");
+    /// ```
+    pub const fn from_u64_pair(hi: u64, lo: u64) -> Uuid { Uuid { hi, lo } }
+
+    /// Bytes 0-7 and 8-15 as big-endian `u64`s.
+    ///
+    /// ```nabi
+    /// assert(uuid::Uuid::max().as_u64_pair() == (0xffffffffffffffffu64, 0xffffffffffffffffu64));
+    /// ```
+    pub const fn as_u64_pair(self) -> (u64, u64) { (self.hi, self.lo) }
+
+    /// The 16 bytes, most significant first.
+    ///
+    /// ```nabi
+    /// let b = uuid::NAMESPACE_DNS.as_bytes();
+    /// assert(b[0] == 0x6bu8 && b[15] == 0xc8u8);
+    /// ```
+    pub fn as_bytes(self) -> [u8; 16] {
+        let b = [0u8; 16];
+        for k in 0..8 {
+            b[k] = ((self.hi >> (56 - 8 * k) as u64) & 0xffu64) as u8;
+            b[8 + k] = ((self.lo >> (56 - 8 * k) as u64) & 0xffu64) as u8;
+        }
+        b
+    }
+
+    /// The 16 bytes as a list.
+    ///
+    /// ```nabi
+    /// assert(uuid::Uuid::nil().to_list().len() == 16);
+    /// ```
+    pub fn to_list(self) -> List<u8> {
+        let b = self.as_bytes();
+        let out: List<u8> = List::with_capacity(16);
+        for x in b { out.push(x); }
+        out
+    }
+
+    /// Whether this is the nil UUID.
+    ///
+    /// ```nabi
+    /// assert(!uuid::Uuid::v4().is_nil());
+    /// ```
+    pub const fn is_nil(self) -> bool { self.hi == 0u64 && self.lo == 0u64 }
+
+    /// Whether this is the max UUID.
+    ///
+    /// ```nabi
+    /// assert(!uuid::Uuid::nil().is_max());
+    /// ```
+    pub const fn is_max(self) -> bool { self.hi == 0xffffffffffffffffu64 && self.lo == 0xffffffffffffffffu64 }
+
+    /// The version field's value, 0 to 15, whatever the variant.
+    ///
+    /// ```nabi
+    /// assert(uuid::Uuid::max().version_num() == 15u8);
+    /// ```
+    pub const fn version_num(self) -> u8 { ((self.hi >> 12) & 0xfu64) as u8 }
+
+    /// The version, for an RFC 9562 UUID numbered 1 to 8; `none` for
+    /// others (nil, max, other variants, unknown numbers).
+    ///
+    /// ```nabi
+    /// assert(uuid::NAMESPACE_DNS.version() == uuid::Version::Mac);
+    /// assert(uuid::Uuid::nil().version() is none);
+    /// ```
+    pub fn version(self) -> Version | none {
+        if self.variant() != Variant::Rfc { return none; }
+        Version::from_number(self.version_num())
+    }
+
+    /// The variant field.
+    ///
+    /// ```nabi
+    /// assert(uuid::Uuid::max().variant() == uuid::Variant::Future);
+    /// ```
+    pub fn variant(self) -> Variant {
+        let b = self.lo >> 61;
+        if b < 4u64 {
+            Variant::Ncs
+        } else if b < 6u64 {
+            Variant::Rfc
+        } else if b == 6u64 {
+            Variant::Microsoft
+        } else {
+            Variant::Future
+        }
+    }
+
+    /// The 60-bit timestamp of a version 1 or 6 UUID: 100 ns intervals
+    /// since 1582-10-15 UTC; `none` for other versions.
+    ///
+    /// ```nabi
+    /// let u = try! uuid::parse("1ec9414c-232a-6b00-b3c8-9f6bdeced846");
+    /// assert(u.gregorian_ticks() == 0x1ec9414c232ab00u64);
+    /// ```
+    pub fn gregorian_ticks(self) -> u64 | none {
+        let v = self.version();
+        if v == Version::Mac {
+            let low = self.hi >> 32;
+            let mid = (self.hi >> 16) & 0xffffu64;
+            let high = self.hi & 0xfffu64;
+            return (high << 48) | (mid << 32) | low;
+        }
+        if v == Version::SortMac {
+            return ((self.hi >> 16) << 12) | (self.hi & 0xfffu64);
+        }
+        none
+    }
+
+    /// Unix time in milliseconds of a version 1, 6 or 7 UUID (versions
+    /// 1 and 6 rounded down, before 1970 negative); `none` for others.
+    ///
+    /// ```nabi
+    /// let u = try! uuid::parse("017f22e2-79b0-7cc3-98c4-dc0c0c07398f");
+    /// assert(u.unix_ms() == 1645557742000);
+    /// ```
+    pub fn unix_ms(self) -> i64 | none {
+        if self.version() == Version::SortRand {
+            return (self.hi >> 16) as i64;
+        }
+        let t = self.gregorian_ticks() ?? { return none; };
+        let d = (t as i64) - (GREGORIAN_UNIX as i64);
+        // Floor division: a time before 1970 rounds toward the past.
+        let q = d / 10000;
+        if d % 10000 < 0 { q - 1 } else { q }
+    }
+
+    /// Version 1 or 6.
+    fn is_gregorian(self) -> bool {
+        let v = self.version();
+        v == Version::Mac || v == Version::SortMac
+    }
+
+    /// The 14-bit clock sequence of a version 1 or 6 UUID.
+    ///
+    /// ```nabi
+    /// let u = uuid::Uuid::v6(1u64, 0x1234u16, 5u64);
+    /// assert(u.clock_seq() == 0x1234u16);
+    /// ```
+    pub fn clock_seq(self) -> u16 | none {
+        if !self.is_gregorian() { return none; }
+        ((self.lo >> 48) & 0x3fffu64) as u16
+    }
+
+    /// The 48-bit node of a version 1 or 6 UUID.
+    ///
+    /// ```nabi
+    /// let u = uuid::Uuid::v1(1u64, 2u16, 0x9f6bdeced846u64);
+    /// assert(u.node() == 0x9f6bdeced846u64);
+    /// ```
+    pub fn node(self) -> u64 | none {
+        if !self.is_gregorian() { return none; }
+        self.lo & MASK48
+    }
+
+    /// Read a UUID: hyphenated (`8-4-4-4-12` hex digits), simple (32
+    /// hex digits), braced (`{..}` around the hyphenated form) or a URN
+    /// (`urn:uuid:` and the hyphenated form); digits and the prefix in
+    /// either case.
+    ///
+    /// ```nabi
+    /// let a = try! uuid::Uuid::parse("{f81d4fae-7dec-11d0-a765-00a0c91e6bf6}");
+    /// assert(a == try! uuid::Uuid::parse("F81D4FAE7DEC11D0A76500A0C91E6BF6"));
+    /// ```
+    pub fn parse(s: str) throws (UuidError) -> Uuid { try text::parse(s) }
+
+    /// The hyphenated form in lowercase, as `Display` writes it.
+    ///
+    /// ```nabi
+    /// assert(uuid::NAMESPACE_OID.to_str() == "6ba7b812-9dad-11d1-80b4-00c04fd430c8");
+    /// ```
+    pub fn to_str(self) -> str { text::write(self.hi, self.lo, true, false) }
+
+    /// The hyphenated form in uppercase.
+    ///
+    /// ```nabi
+    /// assert(uuid::NAMESPACE_OID.to_upper() == "6BA7B812-9DAD-11D1-80B4-00C04FD430C8");
+    /// ```
+    pub fn to_upper(self) -> str { text::write(self.hi, self.lo, true, true) }
+
+    /// The 32 hex digits without hyphens, lowercase.
+    ///
+    /// ```nabi
+    /// assert(uuid::NAMESPACE_OID.simple() == "6ba7b8129dad11d180b400c04fd430c8");
+    /// ```
+    pub fn simple(self) -> str { text::write(self.hi, self.lo, false, false) }
+
+    /// The hyphenated form in braces, as Windows' registry writes it.
+    ///
+    /// ```nabi
+    /// assert(uuid::Uuid::nil().braced() == "{00000000-0000-0000-0000-000000000000}");
+    /// ```
+    pub fn braced(self) -> str { "{" + self.to_str() + "}" }
+
+    /// The URN (RFC 9562 section 4).
+    ///
+    /// ```nabi
+    /// assert(uuid::NAMESPACE_DNS.urn() == "urn:uuid:6ba7b810-9dad-11d1-80b4-00c04fd430c8");
+    /// ```
+    pub fn urn(self) -> str { "urn:uuid:" + self.to_str() }
+}
+
+impl Display for Uuid {
+    fn fmt(self, ref f: Formatter) throws (FmtError) { try f.write_str(self.to_str()) }
+}
+
+impl Debug for Uuid {
+    fn fmt(self, ref f: Formatter) throws (FmtError) { try f.write_str(f"Uuid({self.to_str()})") }
+}
+
+impl FromStr for Uuid {
+    type Err = UuidError;
+    fn from_str(s: str) throws (UuidError) -> Uuid { try text::parse(s) }
+}

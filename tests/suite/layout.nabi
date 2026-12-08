@@ -1,0 +1,79 @@
+// Version and variant bits, bytes, order and hashing.
+
+use sup::p;
+use pkg::{Uuid, Variant, Version};
+
+#[test]
+fn v4_bits() {
+    let ones = Uuid::nil();
+    let zeros = Uuid::max();
+    let seen: Dict<Uuid, bool> = Dict::new();
+    for _ in 0..10000 {
+        let u = Uuid::v4();
+        assert(u.version() == Version::Random && u.variant() == Variant::Rfc);
+        let b = u.as_bytes();
+        assert(b[6] >> 4 == 4u8 && b[8] >> 6 == 2u8);
+        assert(seen.insert(u, true) is none, "a v4 repeated");
+        let (h, l) = u.as_u64_pair();
+        let (oh, ol) = ones.as_u64_pair();
+        let (zh, zl) = zeros.as_u64_pair();
+        ones = Uuid::from_u64_pair(oh | h, ol | l);
+        zeros = Uuid::from_u64_pair(zh & h, zl & l);
+    }
+    // Every random bit was seen both ways; only the fixed bits stay.
+    assert(ones == p("ffffffff-ffff-4fff-bfff-ffffffffffff"), f"{ones}");
+    assert(zeros == p("00000000-0000-4000-8000-000000000000"), f"{zeros}");
+}
+
+#[test]
+fn byte_order() {
+    let u = p("00112233-4455-6677-8899-aabbccddeeff");
+    let b = u.as_bytes();
+    for i in 0..16 { assert(b[i] == (i as u8) * 0x11u8); }
+    assert(u.as_u64_pair() == (0x0011223344556677u64, 0x8899aabbccddeeffu64));
+    assert(u.to_list().len() == 16);
+}
+
+#[test]
+fn order_is_bytes() {
+    let a = p("00000000-0000-0000-0000-000000000001");
+    let b = p("00000000-0000-0000-8000-000000000000");
+    let c = p("80000000-0000-0000-0000-000000000000");
+    assert(a < b && b < c && Uuid::nil() < a && c < Uuid::max());
+    let xs = [c, Uuid::max(), a, Uuid::nil(), b];
+    xs.sort();
+    assert(xs == [Uuid::nil(), a, b, c, Uuid::max()]);
+}
+
+#[test]
+fn versions_and_variants() {
+    for n in 1..9 {
+        let v = Version::from_number(n as u8) ?? { panic("none"); };
+        assert(v.number() == n as u8);
+    }
+    assert(Version::from_number(0u8) is none && Version::from_number(9u8) is none);
+    assert(p("00000000-0000-4000-0000-000000000000").variant() == Variant::Ncs);
+    assert(p("00000000-0000-4000-c000-000000000000").variant() == Variant::Microsoft);
+    assert(p("00000000-0000-4000-e000-000000000000").variant() == Variant::Future);
+    // A version number in another variant is not a version.
+    assert(p("00000000-0000-4000-c000-000000000000").version() is none);
+    assert(p("00000000-0000-9000-8000-000000000000").version() is none);
+    assert(p("00000000-0000-9000-8000-000000000000").version_num() == 9u8);
+    assert(p("00000000-0000-2000-8000-000000000000").version() == Version::Dce);
+}
+
+#[test]
+fn gregorian_fields() {
+    // Ticks round trip through both layouts, including the top bits.
+    let t = 0x0fedcba987654321u64;
+    let a = Uuid::v1(t, 0x3fffu16, 0xffffffffffffu64);
+    let b = Uuid::v6(t, 0x3fffu16, 0xffffffffffffu64);
+    assert(a.gregorian_ticks() == t && b.gregorian_ticks() == t);
+    assert(a.clock_seq() == 0x3fffu16 && b.node() == 0xffffffffffffu64);
+    // Higher bits are dropped, not spilled into other fields.
+    let c = Uuid::v1(0xffffffffffffffffu64, 0xffffu16, 0xffffffffffffffffu64);
+    assert(c.version() == Version::Mac && c.variant() == Variant::Rfc);
+    // The Gregorian epoch, before 1970.
+    assert(Uuid::v1(0u64, 0u16, 0u64).unix_ms() == -12219292800000);
+    assert(Uuid::v6(1u64, 0u16, 0u64).unix_ms() == -12219292800000);
+}

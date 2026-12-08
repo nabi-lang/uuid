@@ -1,0 +1,12 @@
+Package {
+    name: "uuid",
+    version: "0.1.0",
+    nabi_version: "0.1.14",
+    toolchain: "0.1",
+    description: "UUIDs (RFC 9562): random v4, time-ordered monotonic v7, name-based v3/v5, v1/v6/v8 fields; parse and format every text form",
+    license: "MIT OR Apache-2.0",
+    repository: "https://github.com/nabi-lang/uuid",
+    keywords: ["uuid", "guid", "identifier", "rfc9562", "unique"],
+    categories: ["encoding", "data-structures"],
+    deps: {},
+}
