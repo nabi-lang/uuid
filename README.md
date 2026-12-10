@@ -20,7 +20,7 @@ A `Uuid` is two `u64`s: it is `Copy`, hashes cheaply, and orders as its
 nabi add uuid
 ```
 
-Needs Nabi 0.1.14 or later.
+Needs Nabi 0.2 or later.
 
 ## Usage
 
